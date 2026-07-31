@@ -1,0 +1,400 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Hand Gesture Music & Emoji Interaction</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+    body, html {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #000;
+      font-family: sans-serif;
+    }
+
+    #container {
+      position: relative;
+      width: 100vw;
+      height: 100vh;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+    }
+
+    /* 웹캠 배경: 원래 비율 유지하면서 화면을 덮음 */
+    #webcam {
+      position: absolute;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      transform: scaleX(-1); /* 셀피 모드 반전 */
+      z-index: 1;
+    }
+
+    /* Three.js 캔버스 Overlay */
+    #canvas3d {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+      z-index: 2;
+      pointer-events: none;
+    }
+
+    /* 시작 안내 Overlay */
+    #overlay {
+      position: absolute;
+      z-index: 10;
+      color: #fff;
+      background: rgba(0, 0, 0, 0.7);
+      padding: 24px 36px;
+      border-radius: 16px;
+      text-align: center;
+      backdrop-filter: blur(8px);
+      box-shadow: 0 8px 32px rgba(0, 0, 0, 0.3);
+    }
+
+    #start-btn {
+      margin-top: 16px;
+      padding: 12px 28px;
+      font-size: 16px;
+      font-weight: bold;
+      color: #fff;
+      background: linear-gradient(135deg, #ff416c, #ff4b2b);
+      border: none;
+      border-radius: 24px;
+      cursor: pointer;
+      transition: transform 0.2s, box-shadow 0.2s;
+    }
+
+    #start-btn:hover {
+      transform: scale(1.05);
+      box-shadow: 0 4px 15px rgba(255, 75, 43, 0.5);
+    }
+  </style>
+
+  <!-- Three.js CDN -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+
+  <!-- MediaPipe Hands & Camera Utils CDN -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+</head>
+<body>
+
+  <div id="container">
+    <video id="webcam" autoplay playsinline muted></video>
+    <canvas id="canvas3d"></canvas>
+
+    <div id="overlay">
+      <h2>🎵 핸드 제스처 모션 이펙트</h2>
+      <p style="margin-top: 8px; font-size: 14px; opacity: 0.8;">웹캠을 켜고 엄지와 손가락을 집어(Pinch) 음악을 연주해 보세요!</p>
+      <button id="start-btn">시작하기</button>
+    </div>
+  </div>
+
+  <script>
+    // Global MediaPipe Binding 확인
+    const Hands = window.Hands;
+    const Camera = window.Camera;
+
+    // 8개 손가락별 매핑 데이터 (🎵, 🎶 이모지만 교대로 사용 & 주파수 도~높은도)
+    const FINGER_DATA = [
+      { id: 'Left_Index',   emoji: '🎵', note: 261.63 }, // 도
+      { id: 'Left_Middle',  emoji: '🎶', note: 293.66 }, // 레
+      { id: 'Left_Ring',    emoji: '🎵', note: 329.63 }, // 미
+      { id: 'Left_Pinky',   emoji: '🎶', note: 349.23 }, // 파
+      { id: 'Right_Index',  emoji: '🎵', note: 392.00 }, // 솔
+      { id: 'Right_Middle', emoji: '🎶', note: 440.00 }, // 라
+      { id: 'Right_Ring',   emoji: '🎵', note: 493.88 }, // 시
+      { id: 'Right_Pinky',  emoji: '🎶', note: 523.25 }  // 높은 도
+    ];
+
+    // MediaPipe 손가락 랜드마크 인덱스
+    const FINGER_INDICES = {
+      THUMB: 4,
+      INDEX: 8,
+      MIDDLE: 12,
+      RING: 16,
+      PINKY: 20
+    };
+
+    // Web Audio API Synth 생성
+    let audioCtx = null;
+    function playSound(freq) {
+      if (!audioCtx) return;
+      
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, audioCtx.currentTime);
+
+      // 서스테인 & 페이드아웃 사운드 엔벨로프
+      gain.gain.setValueAtTime(0.3, audioCtx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + 1.2);
+
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+
+      osc.start();
+      osc.stop(audioCtx.currentTime + 1.2);
+    }
+
+    // Three.js 변수
+    let scene, camera, renderer;
+    const activeParticles = [];
+    const fingerEmojiSpriteMap = new Map(); // 각 손가락 팁에 띄울 텍스트 스프라이트
+
+    // 이모지를 3D Texture로 변환하는 함수
+    function createEmojiTexture(emoji) {
+      const canvas = document.createElement('canvas');
+      canvas.width = 128;
+      canvas.height = 128;
+      const ctx = canvas.getContext('2d');
+      ctx.font = '80px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(emoji, 64, 64);
+
+      const texture = new THREE.CanvasTexture(canvas);
+      texture.needsUpdate = true;
+      return texture;
+    }
+
+    // 3D 파티클 (퍼지는 음표) 생성
+    function spawnNoteParticle(x, y, emoji) {
+      const texture = createEmojiTexture(emoji);
+      const material = new THREE.SpriteMaterial({
+        map: texture,
+        transparent: true,
+        opacity: 1.0,
+        depthTest: false
+      });
+      const sprite = new THREE.Sprite(material);
+
+      sprite.position.set(x, y, 0);
+      // 더 작게 설정 (기존 0.4 -> 0.2)
+      sprite.scale.set(0.2, 0.2, 1);
+
+      // 랜덤 속도 부여 (원형으로 퍼지도록)
+      const angle = Math.random() * Math.PI * 2;
+      const speed = 0.3 + Math.random() * 0.4;
+      const vx = Math.cos(angle) * speed;
+      const vy = Math.sin(angle) * speed + 0.2; // 약간 위로 상승
+
+      const duration = 3000 + Math.random() * 2000; // 3~5초 수명
+
+      scene.add(sprite);
+
+      activeParticles.push({
+        sprite,
+        vx,
+        vy,
+        spawnTime: performance.now(),
+        duration
+      });
+    }
+
+    // 손가락에 추종하는 기본 이모지 3D Sprite 준비
+    function initFingerSprites() {
+      FINGER_DATA.forEach((item, idx) => {
+        const texture = createEmojiTexture(item.emoji);
+        const material = new THREE.SpriteMaterial({
+          map: texture,
+          transparent: true,
+          opacity: 0.9,
+          depthTest: false
+        });
+        const sprite = new THREE.Sprite(material);
+        // 손가락 위 표시 이모지 크기도 좀 더 작게 조정 (기존 0.3 -> 0.15)
+        sprite.scale.set(0.15, 0.15, 1);
+        sprite.visible = false;
+        scene.add(sprite);
+        fingerEmojiSpriteMap.set(idx, sprite);
+      });
+    }
+
+    // Three.js 초기화
+    function initThree() {
+      const canvas3d = document.getElementById('canvas3d');
+      scene = new THREE.Scene();
+
+      // 화면 크기 기반 직교 카메라 설정 (2D 스크린 좌표와 direct 매핑)
+      const aspect = window.innerWidth / window.innerHeight;
+      camera = new THREE.OrthographicCamera(-aspect, aspect, 1, -1, 0.1, 1000);
+      camera.position.z = 10;
+
+      renderer = new THREE.WebGLRenderer({ canvas: canvas3d, alpha: true, antialias: true });
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+
+      initFingerSprites();
+
+      window.addEventListener('resize', onWindowResize);
+    }
+
+    function onWindowResize() {
+      const aspect = window.innerWidth / window.innerHeight;
+      camera.left = -aspect;
+      camera.right = aspect;
+      camera.top = 1;
+      camera.bottom = -1;
+      camera.updateProjectionMatrix();
+
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    }
+
+    // 화면(Normalized 0~1) 좌표를 Three.js 카메라 공간 좌표로 변환
+    function normToWorld(x, y) {
+      // 미러링 고려 (x축 반전)
+      const flippedX = 1 - x;
+      const aspect = window.innerWidth / window.innerHeight;
+      const worldX = (flippedX - 0.5) * (aspect * 2);
+      const worldY = -(y - 0.5) * 2;
+      return { x: worldX, y: worldY };
+    }
+
+    // 핀치 상태 감지 저장용
+    const pinchStates = new Array(8).fill(false);
+
+    // MediaPipe 인식 처리
+    function onResults(results) {
+      // 전체 이모지 스프라이트 숨김 초기화
+      fingerEmojiSpriteMap.forEach(sprite => sprite.visible = false);
+
+      if (!results.multiHandLandmarks || results.multiHandLandmarks.length === 0) {
+        return;
+      }
+
+      results.multiHandLandmarks.forEach((landmarks, handIdx) => {
+        const handedness = results.multiHandedness[handIdx].label; // "Left" or "Right"
+        const thumbTip = landmarks[FINGER_INDICES.THUMB];
+
+        const targetFingers = [
+          { name: 'INDEX', idx: FINGER_INDICES.INDEX, dataIdxOffset: 0 },
+          { name: 'MIDDLE', idx: FINGER_INDICES.MIDDLE, dataIdxOffset: 1 },
+          { name: 'RING', idx: FINGER_INDICES.RING, dataIdxOffset: 2 },
+          { name: 'PINKY', idx: FINGER_INDICES.PINKY, dataIdxOffset: 3 }
+        ];
+
+        targetFingers.forEach(f => {
+          // 왼손 0~3, 오른손 4~7 데이터 인덱스 매핑
+          const dataIdx = (handedness === 'Left' ? 0 : 4) + f.dataIdxOffset;
+          const tip = landmarks[f.idx];
+          const pos = normToWorld(tip.x, tip.y);
+
+          // 1. 손가락 끝 이모지 위치 업데이트
+          const sprite = fingerEmojiSpriteMap.get(dataIdx);
+          if (sprite) {
+            sprite.position.set(pos.x, pos.y + 0.05, 0); // 손가락 살짝 위에 표출
+            sprite.visible = true;
+          }
+
+          // 2. 엄지와 해당 손가락 유클리드 거리 계산 (핀치 판별)
+          const dx = tip.x - thumbTip.x;
+          const dy = tip.y - thumbTip.y;
+          const dz = tip.z - thumbTip.z;
+          const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+
+          const PINCH_THRESHOLD = 0.055; // 핀치 임계값
+          const isPinched = dist < PINCH_THRESHOLD;
+
+          // 3. 핀치 발생 순간 Trigger
+          if (isPinched && !pinchStates[dataIdx]) {
+            pinchStates[dataIdx] = true;
+
+            // 소리 재생
+            playSound(FINGER_DATA[dataIdx].note);
+
+            // 음표 파티클 3D 생성
+            spawnNoteParticle(pos.x, pos.y, FINGER_DATA[dataIdx].emoji);
+          } else if (!isPinched) {
+            pinchStates[dataIdx] = false;
+          }
+        });
+      });
+    }
+
+    // 메인 애니메이션 루프
+    function animate(now) {
+      requestAnimationFrame(animate);
+
+      // 파티클 애니메이션 업데이트
+      for (let i = activeParticles.length - 1; i >= 0; i--) {
+        const p = activeParticles[i];
+        const elapsed = now - p.spawnTime;
+        const progress = elapsed / p.duration;
+
+        if (progress >= 1.0) {
+          // 제거
+          scene.remove(p.sprite);
+          p.sprite.material.dispose();
+          p.sprite.material.map.dispose();
+          activeParticles.splice(i, 1);
+          continue;
+        }
+
+        // 위치 이동 (퍼지는 이동 효과 유지)
+        p.sprite.position.x += p.vx * 0.016;
+        p.sprite.position.y += p.vy * 0.016;
+
+        // 크기는 작은 상태로 고정 유지, 페이드 효과(투명도 감소) 적용
+        p.sprite.material.opacity = 1.0 - progress;
+      }
+
+      renderer.render(scene, camera);
+    }
+
+    // 앱 시작 연동
+    async function startApp() {
+      document.getElementById('overlay').style.display = 'none';
+
+      // 오디오 컨텍스트 활성화
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      if (audioCtx.state === 'suspended') {
+        await audioCtx.resume();
+      }
+
+      initThree();
+
+      const videoElement = document.getElementById('webcam');
+
+      // MediaPipe Hands 설정
+      const hands = new Hands({
+        locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+      });
+
+      hands.setOptions({
+        maxNumHands: 2,
+        modelComplexity: 1,
+        minDetectionConfidence: 0.6,
+        minTrackingConfidence: 0.6
+      });
+
+      hands.onResults(onResults);
+
+      // 웹캠 실행
+      const cameraUtil = new Camera(videoElement, {
+        onFrame: async () => {
+          await hands.send({ image: videoElement });
+        },
+        width: 1280,
+        height: 720
+      });
+
+      cameraUtil.start();
+      animate(performance.now());
+    }
+
+    document.getElementById('start-btn').addEventListener('click', startApp);
+  </script>
+</body>
+</html>
